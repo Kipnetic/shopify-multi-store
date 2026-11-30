@@ -47,6 +47,27 @@ function oauthError(error, description, status = 400, headers = {}) {
 export function errorPage(status, message) {
     return htmlPage({ status, title: "Sign-in problem", body: `<div class="card"><h1>Sign-in problem</h1><p>${escapeHtml(message)}</p></div>` });
 }
+/**
+ * Answer a consent decision with a page that moves on to the client by meta refresh, with a link
+ * as a fallback, instead of a 3xx. Chromium applies the consent page's CSP form-action to every
+ * hop of a redirect that follows a form POST, so a client callback that itself redirects to a
+ * host or app scheme we cannot list (Grok's cursor.com callback, 2026-11-30) is cancelled
+ * silently and Approve appears to do nothing. A refresh is a fresh navigation outside form-action.
+ * Private-use schemes keep the 303 (see below). Both clear the consent cookie.
+ */
+function handBack(location, host) {
+    // A private-use scheme (cursor://, vendorapp:) keeps the direct 303: browsers launch an app
+    // only from a navigation that carries the click, and its single hop is listed in form-action.
+    if (!/^https?:/i.test(location))
+        return redirect(location, 303, { "set-cookie": cookie(CONSENT_COOKIE, "", 0) });
+    const target = escapeHtml(location);
+    return htmlPage({
+        title: "Returning to your app",
+        head: `<meta http-equiv="refresh" content="0;url=${target}">`,
+        body: `<div class="card"><h1>Returning you to your app</h1><p class="muted">Sending you to</p><p class="target">${escapeHtml(host)}</p><p><a href="${target}">Continue</a> if nothing happens.</p></div>`,
+        headers: { "set-cookie": cookie(CONSENT_COOKIE, "", 0) }
+    });
+}
 function redirect(location, status = 302, headers = {}) {
     return new Response(null, { status, headers: { location, ...NO_STORE, ...headers } });
 }
@@ -552,8 +573,7 @@ ${open ? `<div class="warn"><p>This app's return address is not on this server's
         if (!await this.options.store.take("consent", key))
             return errorPage(400, expired);
         const { pending, email } = record;
-        const clearCookie = { "set-cookie": cookie(CONSENT_COOKIE, "", 0) };
-        const back = (params) => redirect(this.clientRedirect(pending.redirectUri, { ...params, state: pending.clientState }), 303, clearCookie);
+        const back = (params) => handBack(this.clientRedirect(pending.redirectUri, { ...params, state: pending.clientState }), redirectDisplayHost(pending.redirectUri));
         if (form.get("decision") !== "approve") {
             await this.auditAuth({ event: "consent_denied", user: email, clientId: pending.clientId });
             return back({ error: "access_denied", error_description: "The user denied access." });
@@ -562,7 +582,7 @@ ${open ? `<div class="warn"><p>This app's return address is not on this server's
         if (!redirectClass)
             return back({ error: "access_denied", error_description: "The redirect URI is no longer allowed on this server." });
         await this.auditAuth({ event: "consent_approved", user: email, clientId: pending.clientId });
-        return redirect(await this.issueCode(pending, email), 303, clearCookie);
+        return handBack(await this.issueCode(pending, email), redirectDisplayHost(pending.redirectUri));
     }
     // ---------- Token endpoint ----------
     async token(request) {

@@ -15,7 +15,7 @@ import { requestSource, setRequestSource } from "../dist/hosted/request-source.j
 import { KNOWN_CLIENT_REDIRECTS, RedirectPolicy, isSafePrivateUseRedirect, redirectListFromEnv, redirectUriMatches } from "../dist/hosted/known-clients.js";
 import { buildHostedAppFromEnv } from "../dist/serve.js";
 import {
-  CLAUDE_CALLBACK, KEY, ORIGIN, RESOURCE, auditLines, authorize, authorizeQuery, call, chooseStore, consentForm, cookieNamed, login, loginCookie,
+  CLAUDE_CALLBACK, KEY, ORIGIN, RESOURCE, auditLines, authorize, authorizeQuery, call, chooseStore, consentForm, cookieNamed, handBackLocation, login, loginCookie,
   mcpClient, pageSignIn, pkce, registerClient, setup, shopifyBack, shopifyMock, signedCallback, startToCallback, submitConsent, tokenRequest, ts, useStores
 } from "./hosted-fixture.mjs";
 
@@ -1065,6 +1065,21 @@ test("consent CSP allows Cursor's www callback and apex redirect", async (t) => 
   assert.match(page.headers.get("content-security-policy"), /form-action 'self' https:\/\/www\.cursor\.com https:\/\/cursor\.com(?:;|$)/);
 });
 
+test("consent hands back to the client with a page, so the callback's own redirects are not bound by form-action", async (t) => {
+  const { app } = await setup(t);
+  const redirectUri = "https://www.cursor.com/agents/mcp/oauth/callback";
+  const { body: client } = await registerClient(app, { redirect_uris: [redirectUri] });
+  const decided = await submitConsent(app, await startToCallback(app, { clientId: client.client_id, redirectUri, challenge: pkce().challenge, state: "a&b<c" }));
+  const target = await handBackLocation(decided);
+  assert.equal(`${target.origin}${target.pathname}`, redirectUri);
+  assert.ok(target.searchParams.get("code"));
+  assert.equal(target.searchParams.get("state"), "a&b<c");
+  assert.match(decided.headers.get("content-security-policy"), /form-action 'self'(?:;|$)/);
+  assert.match(decided.headers.getSetCookie().join("\n"), /__Host-sms_consent=; .*Max-Age=0/, "consent cookie cleared");
+  assert.equal(decided.headers.get("cache-control"), "no-store");
+  assert.equal(decided.headers.get("referrer-policy"), "no-referrer");
+});
+
 test("consent deny returns access_denied, and approval is never remembered", async (t) => {
   const { app } = await setup(t);
   const { body: client } = await registerClient(app);
@@ -1084,8 +1099,7 @@ test("consent deny returns access_denied, and approval is never remembered", asy
   const { html } = await consentForm(again.clone());
   assert.ok(!html.includes("remembered for 30 days"));
   const back = await submitConsent(app, again);
-  assert.equal(back.status, 303);
-  assert.ok(new URL(back.headers.get("location")).searchParams.get("code"));
+  assert.ok((await handBackLocation(back)).searchParams.get("code"));
   assert.equal((await startToCallback(app, { clientId: client.client_id, email: "sam@bariatricpal.com" })).status, 200);
 });
 
@@ -1107,7 +1121,7 @@ test("consent CSRF token and cookie are bound, single use, and short-lived", asy
     headers: { "content-type": "application/x-www-form-urlencoded", origin: ORIGIN, cookie: form.cookie },
     body: new URLSearchParams({ consent: form.consent, csrf: form.csrf, decision: "approve" })
   });
-  assert.equal((await post()).status, 303);
+  assert.equal((await post()).status, 200);
   assert.equal((await post()).status, 400, "single use");
 
   const { body: cli } = await registerClient(app, { redirect_uris: ["http://127.0.0.1:5555/cb"] });
@@ -1132,8 +1146,7 @@ test("with OAUTH_ALLOW_ANY_REDIRECT, unlisted redirects always show consent with
   assert.match(html, /not on this server's list of known apps/);
   assert.ok(!html.includes("remembered for 30 days"));
   const decided = await submitConsent(app, first);
-  assert.equal(decided.status, 303);
-  assert.equal(new URL(decided.headers.get("location")).host, "tools.example.com");
+  assert.equal((await handBackLocation(decided)).host, "tools.example.com");
   // Never remembered.
   assert.equal((await startToCallback(app, { clientId: client.client_id, redirectUri })).status, 200);
 
@@ -1142,8 +1155,10 @@ test("with OAUTH_ALLOW_ANY_REDIRECT, unlisted redirects always show consent with
   const page = await startToCallback(app, { clientId: desktop.client_id, redirectUri: custom });
   assert.match(page.headers.get("content-security-policy"), /form-action 'self' vendorapp:/);
   const back = await submitConsent(app, page);
+  // App schemes keep the direct 303 so the browser still treats the launch as the user's click.
   assert.equal(back.status, 303);
   assert.match(back.headers.get("location"), /^vendorapp:\/\/ide\.example\/mcp\/callback\?code=/);
+  assert.match(back.headers.getSetCookie().join("\n"), /__Host-sms_consent=; .*Max-Age=0/, "consent cookie cleared");
 });
 
 test("client metadata documents are accepted from any HTTPS host by default", async (t) => {

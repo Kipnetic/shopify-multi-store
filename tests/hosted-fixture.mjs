@@ -235,6 +235,23 @@ export async function consentForm(page) {
   return { html, consent: field("consent"), csrf: field("csrf"), cookie };
 }
 
+/**
+ * The client redirect from a decided consent. The decision answers with a page that moves on by
+ * meta refresh (and a link), never a 3xx: Chromium applies the consent page's CSP form-action to
+ * every hop of a redirect that follows a form POST, so a client callback that bounces anywhere
+ * unlisted is silently cancelled (Grok, 2026-11-30).
+ */
+export async function handBackLocation(response) {
+  const html = await response.clone().text();
+  assert.equal(response.status, 200, html);
+  assert.equal(response.headers.get("location"), null, "no Location header");
+  const target = /<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(html)?.[1];
+  assert.ok(target, html);
+  const unescaped = target.replace(/&quot;/g, '"').replace(/&#39;/g, "'").replace(/&lt;/g, "<").replace(/&gt;/g, ">").replace(/&amp;/g, "&");
+  assert.ok(html.includes(`href="${target}"`), "a link to the same target");
+  return new URL(unescaped);
+}
+
 export async function submitConsent(app, page, decision = "approve", tamper = {}) {
   const form = await consentForm(page);
   return call(app, "/consent", {
@@ -249,8 +266,7 @@ export async function authorize(app, { clientId, redirectUri = CLAUDE_CALLBACK, 
   const back = await startToCallback(app, { clientId, redirectUri, challenge, email, alias, token, state, flag });
   if (back.status === 200) {
     const decided = await submitConsent(app, back, decision);
-    assert.equal(decided.status, 303, await decided.clone().text());
-    return new URL(decided.headers.get("location"));
+    return handBackLocation(decided);
   }
   assert.equal(back.status, 302, await back.clone().text());
   return new URL(back.headers.get("location"));
