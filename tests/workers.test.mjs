@@ -148,7 +148,8 @@ async function signIn(worker, env, origin = ORIGIN) {
   const html = await back.text();
   const field = (name) => new RegExp(`name="${name}" value="([^"]+)"`).exec(html)[1];
   const decided = await call("/consent", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded", origin, cookie: cookieOf(back, "__Host-sms_consent=") }, body: new URLSearchParams({ consent: field("consent"), csrf: field("csrf"), decision: "approve" }) });
-  const code = new URL(decided.headers.get("location")).searchParams.get("code");
+  assert.equal(decided.status, 200, "the consent decision hands back with a page");
+  const code = new URL(/<meta http-equiv="refresh" content="0;url=([^"]+)">/.exec(await decided.clone().text())[1].replace(/&amp;/g, "&")).searchParams.get("code");
   const tokens = await (await call("/token", { method: "POST", headers: { "content-type": "application/x-www-form-urlencoded" }, body: new URLSearchParams({ grant_type: "authorization_code", code, code_verifier: verifier, redirect_uri: CALLBACK, client_id: client.client_id }) })).json();
   assert.match(tokens.access_token, /^sms_at_/);
   return { tokens, client, call };
